@@ -41,7 +41,12 @@ class InferenceMixin:
         if not outputs:
             raise RuntimeError("The ONNX model returned no outputs.")
         result = cls._ortvalue_to_torch(outputs[0]).clone()
-        torch.cuda.synchronize(device_id)
+        stream = getattr(session, "_remacri_stream", None)
+        if stream is None:
+            torch.cuda.synchronize(device_id)
+        else:
+            # Finish the clone before releasing the ORT output buffer.
+            stream.synchronize()
         return result
 
     @staticmethod
