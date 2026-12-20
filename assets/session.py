@@ -1,13 +1,14 @@
 import os
 import time
 import onnxruntime as ort
+import torch
 
 
 class SessionMixin:
     @classmethod
     def _try_create_session(cls, model_path, provider, input_name, batch_size,
                             channels, height, width, timing_cache_path,
-                            diagnostics, device_id):
+                            diagnostics, device_id, worker_slot=None):
         if provider not in ort.get_available_providers():
             print(f"[RemacriOnnxUpscale] Provider unavailable: {provider}")
             return None
@@ -34,6 +35,11 @@ class SessionMixin:
             engine = os.path.join(cls.TRT_ENGINE_CACHE_PATH, f"device_{did}")
             timing = os.path.join(os.path.dirname(timing_cache_path), f"device_{did}",
                                   os.path.basename(timing_cache_path))
+            if worker_slot is not None:
+                # Avoid concurrent TensorRT workers writing the same cache files.
+                engine = os.path.join(engine, f"worker_{worker_slot}")
+                timing = os.path.join(os.path.dirname(timing), f"worker_{worker_slot}",
+                                      os.path.basename(timing))
             os.makedirs(engine, exist_ok=True)
             os.makedirs(os.path.dirname(timing), exist_ok=True)
             minimum = f"{input_name}:1x{channels}x{height}x{width}"
@@ -54,7 +60,20 @@ class SessionMixin:
             providers = [provider]
         started = time.perf_counter()
         try:
+            stream = None
+            if worker_slot is not None and provider in ("CUDAExecutionProvider", "TensorrtExecutionProvider"):
+                stream = torch.cuda.Stream(device=did)
+                cuda_opts["user_compute_stream"] = str(stream.cuda_stream)
+                if provider == "TensorrtExecutionProvider":
+                    trt["user_compute_stream"] = str(stream.cuda_stream)
             session = ort.InferenceSession(model_path, sess_options=opts, providers=providers)
+            if stream is not None and session.get_providers()[0] in (
+                "CUDAExecutionProvider", "TensorrtExecutionProvider"
+            ):
+                # Keep the stream alive as long as ORT holds its native handle.
+                session._remacri_stream = stream
+                # A runtime provider reset would discard the custom stream options.
+                session.disable_fallback()
             label = "CPU" if device_id is None else f"GPU {device_id}"
             print(f"[RemacriOnnxUpscale] Initialized {label}: {session.get_providers()} "
                   f"in {time.perf_counter()-started:.2f}s")
@@ -65,9 +84,9 @@ class SessionMixin:
 
     @classmethod
     def _load_session(cls, model_path, provider, input_name, batch_size, channels,
-                      height, width, timing_cache_path, diagnostics, device_id):
+                      height, width, timing_cache_path, diagnostics, device_id, worker_slot=None):
         key = (os.path.abspath(model_path), provider, device_id, input_name,
-               batch_size, channels, height, width, bool(diagnostics))
+               batch_size, channels, height, width, bool(diagnostics), worker_slot)
         with cls._session_lock:
             if key in cls._sessions:
                 return cls._sessions[key], cls._active_providers[key]
@@ -81,7 +100,7 @@ class SessionMixin:
         for candidate in dict.fromkeys(chain):
             session = cls._try_create_session(model_path, candidate, input_name,
                 batch_size, channels, height, width, timing_cache_path,
-                diagnostics, device_id)
+                diagnostics, device_id, worker_slot)
             if session is not None:
                 active = session.get_providers()[0]
                 with cls._session_lock:
